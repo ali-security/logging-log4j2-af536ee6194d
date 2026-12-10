@@ -24,10 +24,14 @@ import java.nio.file.Paths;
 import org.apache.logging.log4j.core.test.junit.LoggerContextSource;
 import org.apache.logging.log4j.test.junit.CleanUpFiles;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.DisabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @CleanUpFiles("target/test.log") // File name MUST match the one in log4j-filetest.xml.
+@DisabledOnOs(value = OS.WINDOWS, disabledReason = "target/test.log is shared with tests in parallel surefire forks (forkCount=1C); "
+        + "Windows refuses the cleanup delete while another fork holds the file open")
 public class FileOutputTest {
 
     @Test

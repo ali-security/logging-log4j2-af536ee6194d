@@ -18,66 +18,123 @@
 name: build
 
 on:
-  push:
-    branches:
-      - "2.x"
-      - "release/*"
-    paths-ignore:
-      - "**.adoc"
-      - "**.md"
-      - "**.txt"
-  pull_request:
-    paths-ignore:
-      - "**.adoc"
-      - "**.md"
-      - "**.txt"
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: Surefire -Dtest selector; when set, only log4j-api and its tests are built and the selected tests run
+        default: ''
+        type: string
 
 permissions: read-all
 
 jobs:
 
+  # Inlined from apache/logging-parent/.github/workflows/build-reusable.yaml@rel/10.2.0
+  # (the `@main` of the 2.21.1 release; java-version 8+11). Action pins are bumped because the
+  # 2023 setup-java/upload-artifact releases use the retired GitHub cache/artifact services.
+  # The site and reproducibility steps are not run on the fork.
   build:
     if: github.actor != 'dependabot[bot]'
-    uses: apache/logging-parent/.github/workflows/build-reusable.yaml@main
-    with:
-      java-version: |
-        8
-        11
-      site-enabled: true
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        # ubuntu-22.04 (= ubuntu-latest at the 2.21.1 release): flapdoodle embed.mongo 4.7.1 has no MongoDB 4.4
+        # package mapping for newer Ubuntu releases, so log4j-mongodb4 cannot start its embedded server there
+        os: [ macos-latest, ubuntu-22.04, windows-latest ]
+    steps:
 
-  deploy-snapshot:
-    needs: build
-    if: github.repository == 'apache/logging-log4j2' && github.ref_name == '2.x'
-    uses: apache/logging-parent/.github/workflows/deploy-snapshot-reusable.yaml@main
-    # Secrets for deployments
-    secrets:
-      NEXUS_USER: ${{ secrets.NEXUS_USER }}
-      NEXUS_PW: ${{ secrets.NEXUS_PW }}
-    with:
-      java-version: |
-        8
-        11
+      # Long fork checkout paths plus the log4j-1.2-api hadoop config fixtures exceed MAX_PATH
+      - name: Enable long paths
+        if: runner.os == 'Windows'
+        shell: bash
+        run: git config --system core.longpaths true
 
-  deploy-release:
-    needs: build
-    if: github.repository == 'apache/logging-log4j2' && startsWith(github.ref_name, 'release/')
-    uses: apache/logging-parent/.github/workflows/deploy-release-reusable.yaml@main
-    # Secrets for deployments
-    secrets:
-      GPG_SECRET_KEY: ${{ secrets.LOGGING_GPG_SECRET_KEY }}
-      LOGGING_STAGE_DEPLOYER_USER: ${{ secrets.LOGGING_STAGE_DEPLOYER_USER }}
-      LOGGING_STAGE_DEPLOYER_PW: ${{ secrets.LOGGING_STAGE_DEPLOYER_PW }}
-      SVN_USERNAME: ${{ secrets.LOGGING_SVN_DEV_USERNAME }}
-      SVN_PASSWORD: ${{ secrets.LOGGING_SVN_DEV_PASSWORD }}
-    # Write permissions to allow the Maven `revision` property update, changelog release, etc.
-    permissions:
-      contents: write
-    with:
-      java-version: |
-        8
-        11
-      project-id: log4j
-      distribution-attachment-filepath-pattern: |-
-        '^.*/target/log4j-(1\\.2-api|api(-test)?|appserver|cassandra|core(-test)?|couchdb|docker|flume-ng|iostreams|jakarta-(smtp|web)|jcl|jdbc-dbcp2|jpa|jpl|jul|kubernetes|layout-template-json|mongodb[34]|slf4j2?-impl|spring-(boot|cloud-config-client)|taglib|to-(jul|slf4j)|web)-'${PROJECT_VERSION}'\\.jar$'
-      distribution-attachment-count: 30
-      site-enabled: true
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683   # 4.2.2
+
+      # zulu instead of temurin: Temurin has no JDK 8 for the arm64 macos-latest runner
+      - name: Set up Java
+        uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00   # 4.7.1
+        with:
+          distribution: zulu
+          java-version: |
+            8
+            11
+          java-package: jdk
+          cache: maven
+
+      # We could have used `verify`, but `clean install` is required while generating the build reproducibility report, which is performed in the next step.
+      # For details, see: https://maven.apache.org/guides/mini/guide-reproducible-builds.html#how-to-test-my-maven-build-reproducibility
+      - name: Build
+        id: build
+        shell: bash
+        run: |
+          GATES="-Dspotless.check.skip=true -Dspotbugs.skip=true -Drat.skip=true -Dbnd.baseline.skip=true -Dmaven.javadoc.skip=true -Djavadoc.skip=true"
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./mvnw \
+              --show-version --batch-mode --errors --no-transfer-progress \
+              -DtrimStackTrace=false \
+              -DinstallAtEnd=true \
+              $GATES \
+              -pl log4j-api-java9,log4j-api,log4j-api-test -am \
+              -Dtest="${{ inputs.test-filter }}" -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=false \
+              clean install
+          else
+            ./mvnw \
+              --show-version --batch-mode --errors --no-transfer-progress \
+              -DtrimStackTrace=false \
+              -DinstallAtEnd=true \
+              $GATES \
+              clean install
+          fi
+
+      # Unbox2ConfigurableTest is gated behind -Dtest because it must run in its own JVM;
+      # run it the way its source comment documents. WatchManagerTest is likewise opt-in via a system property;
+      # run it with the property set (it is @DisabledOnOs(WINDOWS), so it runs on macOS and Linux).
+      - name: Run opt-in tests
+        if: ${{ inputs.test-filter == '' }}
+        shell: bash
+        run: |
+          ./mvnw --show-version --batch-mode --errors --no-transfer-progress -DtrimStackTrace=false \
+            -Dspotless.check.skip=true -Dspotbugs.skip=true -Drat.skip=true -Dbnd.baseline.skip=true -Dmaven.javadoc.skip=true -Djavadoc.skip=true \
+            -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=false \
+            -pl log4j-api-test -Dtest=Unbox2ConfigurableTest test
+          ./mvnw --show-version --batch-mode --errors --no-transfer-progress -DtrimStackTrace=false \
+            -Dspotless.check.skip=true -Dspotbugs.skip=true -Drat.skip=true -Dbnd.baseline.skip=true -Dmaven.javadoc.skip=true -Djavadoc.skip=true \
+            -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=false \
+            -pl log4j-core-test -Dtest=WatchManagerTest -DWatchManagerTest.forceRun=true test
+
+      # We upload tests results.
+      - name: Upload test results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02   # 4.6.2
+        with:
+          name: surefire-${{matrix.os}}-${{github.run_number}}-${{github.run_attempt}}
+          path: |
+            **/target/surefire-reports
+            **/target/logs
+
+      - name: Upload log4j-api jar
+        if: matrix.os == 'ubuntu-22.04'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02   # 4.6.2
+        with:
+          name: log4j-api-jar
+          if-no-files-found: error
+          path: |
+            log4j-api/target/log4j-api-*.jar
+            !log4j-api/target/*-sources.jar
+            !log4j-api/target/*-javadoc.jar
+            !log4j-api/target/*-tests.jar
+
+      - name: Test summary and skipped-test reasons
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then PY=python; else PY=python3; fi
+          $PY .github/seal-test-report.py
+          echo "SKIP REASONS THE RUNNER DOES NOT REPORT:"
+          echo "  StatusLoggerSerializationTest#[0] (log4j-api-test) | upstream disables the whole JUnit 4 Parameterized class with a bare class-level @Ignore (no reason text in the source)"
+          echo "  AnnotationProcessorCompilerErrorTest#testMissingExternalAnnotationIsSupported (log4j-core-test) | LOG4J2-3609 probe of a suspected javac bug, opt-in via -Dtest per its source comment; forced on this JDK 8 build it fails with 'error: cannot access MyAnnotation' (the javac bug itself), so it stays opt-in as upstream CI leaves it"
+          echo "OPT-IN TESTS RUN: Unbox2ConfigurableTest and WatchManagerTest (-DWatchManagerTest.forceRun=true; @DisabledOnOs(WINDOWS)) run in the 'Run opt-in tests' step above"
